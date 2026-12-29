@@ -44,7 +44,7 @@ public static class Commands
         for (var i = 0; i < Slots.Count; i++)
         {
             var slot = (Slot)(1 << i);
-            var item = held[i] == 0 ? null : p.GetInventoryItem(held[i]);
+            var item = held[i] == 0 ? null : Appearance.Item(p, held[i]);
             Say(p, $"{Slots.Names(slot)}: {((open & slot) == 0 ? "locked" : item?.NameWithMaterial ?? "empty")}");
         }
         Say(p, $"/appearance unlock <slot>: {Mod.Settings.Price(Mod.Settings.SlotCost)} a slot. /appearance set: use the item you last examined. /appearance clear <slot or all>.");
@@ -58,11 +58,18 @@ public static class Commands
         else Buy(p, slot, null);
     }
 
+    static bool Occupied(Player p)
+    {
+        if (!p.IsTrading && !p.IsBusy && !p.IsDead && !p.Teleporting && !p.IsLoggingOut) return false;
+        Say(p, "Finish what you are doing first.");
+        return true;
+    }
+
     static bool CanPay(Player p, int cost)
     {
         var have = p.GetNumInventoryItemsOfWCID(Mod.Settings.NoteWcid);
-        if (p.IsTrading || p.IsBusy) Say(p, "Finish what you are doing first.");
-        else if (have < cost) Say(p, $"That costs {Mod.Settings.Price(cost)} and you have {have}.");
+        if (Occupied(p)) return false;
+        if (have < cost) Say(p, $"That costs {Mod.Settings.Price(cost)} and you have {have}.");
         else return true;
         return false;
     }
@@ -102,15 +109,19 @@ public static class Commands
             { Say(p, "That is not an item id."); return; }
             guid = id;
         }
-        var item = guid == null ? null : p.GetInventoryItem(guid.Value);
+        var item = guid == null ? null : p.GetInventoryItem(guid.Value) ?? Appearance.Item(p, guid.Value);
         if (item == null) { Say(p, "The item has to be in your pack."); return; }
+        if (item.Lifespan != null) { Say(p, $"{item.NameWithMaterial} will not last, so it cannot go in an appearance slot."); return; }
         if (Appearance.Of(item) is not { } look) { Say(p, $"{item.NameWithMaterial} cannot go in an appearance slot. Armour, clothing and cloaks can."); return; }
         if (!Appearance.Fits(p, look)) { Say(p, $"{item.NameWithMaterial} has no model for your race."); return; }
 
         void Put()
         {
-            if (p.GetInventoryItem(item.Guid) == null) { Say(p, "The item has to be in your pack."); return; }
-            Appearance.Hold(p, Slots.Put(Appearance.Held(p), item.Guid.Full, look.Slots));
+            if (Occupied(p)) return;
+            // look it up again: the question may have been on screen for a while
+            var now = p.GetInventoryItem(item.Guid) ?? Appearance.Item(p, item.Guid.Full);
+            if (now == null) Say(p, "The item has to be in your pack.");
+            else if (!Appearance.PutIn(p, now, look.Slots)) Say(p, "There is no room in your pack for what comes out.");
         }
         var locked = look.Slots & ~Appearance.Unlocked(p);
         if (locked == Slot.None) Put(); else Buy(p, locked, Put);
@@ -120,7 +131,8 @@ public static class Commands
     {
         var slots = text.Equals("all", StringComparison.OrdinalIgnoreCase) ? (Slot)~0 : Slots.Parse(text);
         if (slots == Slot.None) { Say(p, $"Slots: {Slots.Names((Slot)~0)}, or all."); return; }
+        if (Occupied(p)) return;
         var held = Appearance.Held(p);
-        Appearance.TakeOut(p, Slots.Numbers(slots).Select(i => held[i]).Where(g => g != 0).ToHashSet());
+        if (!Appearance.TakeOut(p, Slots.Numbers(slots).Select(i => held[i]).Where(g => g != 0).ToHashSet())) Say(p, "There is no room in your pack.");
     }
 }

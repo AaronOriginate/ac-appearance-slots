@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using ACE.DatLoader;
 using ACE.DatLoader.FileTypes;
 using ACE.Entity;
@@ -5,6 +6,7 @@ using ACE.Entity.Enum;
 using ACE.Entity.Enum.Properties;
 using ACE.Server.Entity.Actions;
 using ACE.Server.Mods;
+using ACE.Server.Network.GameEvent.Events;
 using ACE.Server.Network.GameMessages.Messages;
 using ACE.Server.WorldObjects;
 using HarmonyLib;
@@ -28,8 +30,10 @@ public class Mod : IHarmonyMod
 }
 
 /// <summary>
-/// A character's appearance slots. They are properties on the character, so ACE saves them with it. The item itself
-/// stays in the character's pack and the slot points at it: nothing here can lose or copy an item.
+/// A character's appearance slots. Items in them are out of the pack, as worn gear is, but are not worn: they give no
+/// stats. Which item is in which slot is saved as properties on the character. In the database the items themselves
+/// still belong to the character's main pack, so if a slot is not saved in time, or this mod is taken away, they are
+/// back in the pack at the next login. No crash can lose or copy one.
 /// </summary>
 public static class Appearance
 {
@@ -37,18 +41,31 @@ public static class Appearance
     const PropertyInt UnlockedId = (PropertyInt)41000, CostId = (PropertyInt)41001;
     static PropertyInstanceId ItemId(int slot) => (PropertyInstanceId)(41010 + slot);
 
+    static readonly ConditionalWeakTable<Player, Dictionary<uint, WorldObject>> Slotted = new();
+    static Dictionary<uint, WorldObject> Items(Player p) => Slotted.GetOrCreateValue(p);
+    public static WorldObject? Item(Player p, uint guid) => Items(p).GetValueOrDefault(guid);
+
+    static readonly ConditionalWeakTable<WorldObject, object> Away = new();
+    /// <summary>Whether an item is in anyone's slot.</summary>
+    public static bool IsSlotted(WorldObject item) => Away.TryGetValue(item, out _);
+
     public static Slot Unlocked(Player p) => (Slot)(p.GetProperty(UnlockedId) ?? 0);
     public static void Unlock(Player p, Slot s) => p.SetProperty(UnlockedId, (int)(Unlocked(p) | s));
 
     public static uint[] Held(Player p) => Enumerable.Range(0, Slots.Count).Select(i => p.GetProperty(ItemId(i)) ?? 0).ToArray();
 
     /// <summary>Saves what the slots hold, then shows it to the player and everyone who can see them.</summary>
-    public static void Hold(Player p, uint[] items)
+    static void Hold(Player p, uint[] items)
+    {
+        Save(p, items);
+        Tell(p);
+        p.EnqueueBroadcast(new GameMessageObjDescEvent(p));
+    }
+
+    static void Save(Player p, uint[] items)
     {
         for (var i = 0; i < Slots.Count; i++)
             if (items[i] == 0) p.RemoveProperty(ItemId(i)); else p.SetProperty(ItemId(i), items[i]);
-        Tell(p);
-        p.EnqueueBroadcast(new GameMessageObjDescEvent(p));
     }
 
     /// <summary>Sends the owner's client the state of the slots. A client that does not know them ignores it.</summary>
@@ -62,26 +79,103 @@ public static class Appearance
         p.Session.Network.EnqueueSend(new GameMessagePrivateUpdatePropertyInt(p, UnlockedId, (int)Unlocked(p)));
     }
 
-    /// <summary>Empties slots whose item has left the pack: sold, traded, dropped, or put on for real.</summary>
-    public static void Tidy(Player p)
-    {
-        var gone = Held(p).Where(g => g != 0 && p.GetInventoryItem(g) == null).ToHashSet();
-        if (gone.Count > 0) TakeOut(p, gone);
-    }
-
-    public static void TakeOut(Player p, ICollection<uint> items)
+    /// <summary>At login, before the client is told what is in the pack: takes the items in the slots back out of it.</summary>
+    public static void Load(Player p)
     {
         var held = Held(p);
+        // The slots can be older than the pack after a crash. Skip items that have gone or no longer fit where they were.
+        foreach (var g in held.Where(g => g != 0).Distinct())
+            if (p.GetInventoryItem(g) is { } item && Of(item) is { } look
+                && Enumerable.Range(0, Slots.Count).All(i => held[i] != g || Slots.Numbers(look.Slots).Contains(i)))
+                FromPack(p, item);
+        Save(p, Without(p, held, held.Where(g => g != 0 && Item(p, g) == null).ToHashSet()));
+    }
+
+    /// <summary>Tells the owner's client about the items in the slots, which the game does not send as they are not in the pack.</summary>
+    public static void Show(Player p)
+    {
+        foreach (var item in Items(p).Values) Send(p, item);
+        Tell(p);
+    }
+
+    static void Send(Player p, WorldObject item)
+    {
+        var owner = item.ContainerId;
+        item.ContainerId = null;   // or the client would put it in the pack
+        p.Session.Network.EnqueueSend(new GameMessageCreateObject(item));
+        item.ContainerId = owner;
+        // Saves run on another thread, so one could have caught it with no owner. This one, made after, puts that right.
+        // It is also the only save the item gets while it is in a slot, as the game's own saves skip it.
+        item.SaveBiotaToDatabase();
+    }
+
+    /// <summary>Lifts an item out of the pack. Send has to follow, as that saves it.</summary>
+    static bool FromPack(Player p, WorldObject item)
+    {
+        if (!p.TryRemoveFromInventory(item.Guid, out var taken)) return false;
+        p.EncumbranceVal += taken.EncumbranceVal ?? 0;   // it still weighs what it did, as worn gear does
+        Items(p)[taken.Guid.Full] = taken;
+        Away.AddOrUpdate(taken, p);
+        taken.ContainerId = p.Guid.Full;
+        return true;
+    }
+
+    static void ToPack(Player p, uint guid)
+    {
+        if (!Items(p).Remove(guid, out var item)) return;
+        Away.Remove(item);
+        p.EncumbranceVal -= item.EncumbranceVal ?? 0;
+        if (!p.TryAddToInventory(item, out var pack, burdenCheck: false))
+        {
+            // Room was checked first, so this should not happen. The item is still the character's in the database.
+            Mod.Log.Error($"No room for {item.Name} (0x{guid:X8}) in {p.Name}'s pack. It will be there at the next login.");
+            return;
+        }
+        item.SaveBiotaToDatabase();
+        p.Session.Network.EnqueueSend(new GameMessageCreateObject(item), new GameEventItemServerSaysContainId(p.Session, item, pack));
+    }
+
+    /// <summary>Moves an item from the pack into its slots. Items it covers completely go back to the pack. False if they have no room.</summary>
+    public static bool PutIn(Player p, WorldObject item, Slot covers)
+    {
+        var before = Held(p);
+        var after = Slots.Put(before, item.Guid.Full, covers);
+        var leaving = before.Where(g => g != 0 && !after.Contains(g)).ToHashSet();
+        var isNew = Item(p, item.Guid.Full) == null;
+        if (leaving.Count > p.GetFreeInventorySlots() + (isNew ? 1 : 0)) return false;
+        if (isNew)
+        {
+            if (!FromPack(p, item)) return false;
+            // Not InventoryRemoveObject: that travels in another queue and can arrive after the create.
+            p.Session.Network.EnqueueSend(new GameMessageDeleteObject(item));
+            Send(p, item);
+        }
+        foreach (var g in leaving) ToPack(p, g);
+        Hold(p, after);
+        return true;
+    }
+
+    static uint[] Without(Player p, uint[] held, ICollection<uint> items)
+    {
         var looks = Looks(p, held);
-        // an item with no look any more goes too, so that it cannot hold a slot and show nothing
-        Hold(p, Slots.Take(held, held.Where(g => g != 0 && (items.Contains(g) || !looks.ContainsKey(g))).ToHashSet(), g => looks[g].Slots, g => Overlay.Layer(looks[g])));
+        return Slots.Take(held, items, g => looks.TryGetValue(g, out var l) ? l.Slots : Slot.None, g => looks.TryGetValue(g, out var l) ? Overlay.Layer(l) : 0);
+    }
+
+    /// <summary>Moves items from their slots to the pack. False if it has no room for them all.</summary>
+    public static bool TakeOut(Player p, ICollection<uint> items)
+    {
+        if (items.Count > p.GetFreeInventorySlots()) return false;
+        var after = Without(p, Held(p), items);
+        foreach (var g in items) ToPack(p, g);
+        Hold(p, after);
+        return true;
     }
 
     static Dictionary<uint, Look> Looks(Player p, uint[] held)
     {
         var looks = new Dictionary<uint, Look>();
         foreach (var g in held.Where(g => g != 0).Distinct())
-            if (p.GetInventoryItem(g) is { } item && Of(item) is { } look && Fits(p, look)) looks[g] = look;
+            if (Item(p, g) is { } item && Of(item) is { } look && Fits(p, look)) looks[g] = look;
         return looks;
     }
 
@@ -150,18 +244,42 @@ public static class Patches
         if (__instance is Player p) Safely(p, "Drawing appearance slots", () => Appearance.Draw(p, __result));
     }
 
+    [HarmonyPrefix, HarmonyPatch(typeof(Player), nameof(Player.PlayerEnterWorld))]
+    public static void Entering(Player __instance) => Safely(__instance, "Loading appearance slots", () => Appearance.Load(__instance));
+
     // a few seconds on, once the client has its own copy of the character to put these on
     [HarmonyPostfix, HarmonyPatch(typeof(Player), nameof(Player.PlayerEnterWorld))]
     public static void Entered(Player __instance) =>
-        Appearance.Later(__instance, 3, p => Safely(p, "Appearance slots at login", () => { Appearance.Tidy(p); Appearance.Tell(p); }));
+        Appearance.Later(__instance, 3, p => Safely(p, "Showing appearance slots", () => Appearance.Show(p)));
 
-    // Moving an item between packs also takes it out for a moment, so look again shortly after.
-    [HarmonyPostfix, HarmonyPatch(typeof(Container), nameof(Container.TryRemoveFromInventory),
-        new[] { typeof(ObjectGuid), typeof(WorldObject), typeof(bool) }, new[] { ArgumentType.Normal, ArgumentType.Out, ArgumentType.Normal })]
-    public static void Removed(Container __instance, ObjectGuid objectGuid, WorldObject item, bool __result)
+    // Some of the game's slower actions, such as walking to a chest to put an item in it, do not stop if the item has
+    // left the pack by the time they finish. These two make sure an item in a slot can never be put anywhere else too.
+    [HarmonyPrefix, HarmonyPatch(typeof(Container), nameof(Container.TryAddToInventory), new[] { typeof(WorldObject), typeof(Container), typeof(int), typeof(bool), typeof(bool) },
+        new[] { ArgumentType.Normal, ArgumentType.Out, ArgumentType.Normal, ArgumentType.Normal, ArgumentType.Normal })]
+    public static bool Adding(WorldObject worldObject, ref Container? container, ref bool __result)
     {
-        if (!__result || (__instance as Player ?? __instance.Container as Player) is not { } p) return;
-        if (item is Container || Appearance.Held(p).Contains(objectGuid.Full))
-            Appearance.Later(p, 1, q => Safely(q, "Checking appearance slots", () => Appearance.Tidy(q)));
+        if (!Appearance.IsSlotted(worldObject)) return true;
+        container = null;
+        return __result = false;
+    }
+
+    [HarmonyPrefix, HarmonyPatch(typeof(Creature), nameof(Creature.TryEquipObject))]
+    public static bool Equipping(WorldObject worldObject, ref bool __result) => !Appearance.IsSlotted(worldObject) || (__result = false);
+
+    // Lets players examine the items in their own slots. Nothing else finds them there, so they cannot be sold,
+    // traded, dropped or used until they are back in the pack.
+    [ThreadStatic] static bool examining;
+
+    [HarmonyPrefix, HarmonyPatch(typeof(Player), nameof(Player.HandleActionIdentifyObject))]
+    public static void Examining() => examining = true;
+
+    [HarmonyFinalizer, HarmonyPatch(typeof(Player), nameof(Player.HandleActionIdentifyObject))]
+    public static void Examined() => examining = false;
+
+    [HarmonyPostfix, HarmonyPatch(typeof(Player), nameof(Player.FindObject), new[] { typeof(ObjectGuid), typeof(Player.SearchLocations), typeof(Container), typeof(Container), typeof(bool) },
+        new[] { ArgumentType.Normal, ArgumentType.Normal, ArgumentType.Out, ArgumentType.Out, ArgumentType.Out })]
+    public static void Found(Player __instance, ObjectGuid objectGuid, ref WorldObject? __result)
+    {
+        if (examining) __result ??= Appearance.Item(__instance, objectGuid.Full);
     }
 }

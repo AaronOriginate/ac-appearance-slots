@@ -10,9 +10,11 @@ Private property updates on the player, using the game's own messages. They are 
 |---|---|---|---|
 | Unlocked slots | PrivateUpdatePropertyInt | 41000 | One bit a slot, in the order below |
 | Price | PrivateUpdatePropertyInt | 41001 | MMDs a slot. If it never arrives, the server has no appearance slots: hide the button |
-| Item in slot n | PrivateUpdatePropertyInstanceID | 41010 + n | The id of an item in the character's pack, or 0 |
+| Item in slot n | PrivateUpdatePropertyInstanceID | 41010 + n | The id of the item in it, or 0 |
 
 A client that does not know these ids can ignore them.
+
+Items in slots are not in the pack. When one goes in, the server deletes the object and creates it again with no container. When it comes out, the server creates it with its container and sends the usual "item is now in this container" event. The object can arrive after the property that names it, so draw the slot again when it does.
 
 ## Slots
 
@@ -37,6 +39,6 @@ Chat commands, sent as if the player typed them.
 |---|---|
 | `/appearance unlock <name>` | A locked slot is clicked |
 | `/appearance set 0x<item id>` | An item is dropped on any slot it covers |
-| `/appearance clear <name>` | An item is lifted out of a slot |
+| `/appearance clear <name>` | A slot is double-clicked, or its item is dropped on the pack |
 
 The server checks everything. It asks before taking MMDs with the game's own Yes/No dialog, and sends the new state when it is done. The client only has to draw what it is sent.
