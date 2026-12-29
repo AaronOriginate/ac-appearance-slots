@@ -1,0 +1,9 @@
+{
+  "NoteWcid": 20630,
+  "NoteName": "MMD",
+  "UnlockCost": 4,
+  "ColourCost": 1,
+  "WearCost": 0,
+  "RequireWornItem": true,
+  "PreviewSeconds": 15
+}
