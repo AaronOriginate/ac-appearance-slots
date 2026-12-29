@@ -1,0 +1,508 @@
+diff --git a/src/AcDream.App/UI/ItemDragPayload.cs b/src/AcDream.App/UI/ItemDragPayload.cs
+index a88565a..9bc5485 100644
+--- a/src/AcDream.App/UI/ItemDragPayload.cs
++++ b/src/AcDream.App/UI/ItemDragPayload.cs
+@@ -15,6 +15,9 @@ public enum ItemDragSource
+     /// <summary>A salvage window cell: a pack item staged there. Lifting it
+     /// unstages it, so letting it go anywhere moves nothing.</summary>
+     Salvage,
++    /// <summary>An appearance slot cell: a pack item lending its look. Lifting
++    /// it empties the slot, so letting it go anywhere moves nothing.</summary>
++    Appearance,
+ }
+ 
+ public static class ItemDragSourceExtensions
+@@ -25,7 +28,8 @@ public static class ItemDragSourceExtensions
+     /// every item window refuse it, so letting it go anywhere moves nothing.
+     /// </summary>
+     public static bool IsAlias(this ItemDragSource source)
+-        => source is ItemDragSource.ShortcutBar or ItemDragSource.Vendor or ItemDragSource.Salvage;
++        => source is ItemDragSource.ShortcutBar or ItemDragSource.Vendor or ItemDragSource.Salvage
++            or ItemDragSource.Appearance;
+ }
+ 
+ public sealed record ItemDragPayload(
+diff --git a/src/AcDream.App/UI/Layout/AppearanceSlotsPanel.cs b/src/AcDream.App/UI/Layout/AppearanceSlotsPanel.cs
+new file mode 100644
+index 0000000..459b8e6
+--- /dev/null
++++ b/src/AcDream.App/UI/Layout/AppearanceSlotsPanel.cs
+@@ -0,0 +1,182 @@
++using System;
++using System.Collections.Generic;
++using System.Numerics;
++using AcDream.Core.Items;
++
++namespace AcDream.App.UI.Layout;
++
++/// <summary>
++/// The paperdoll's appearance slots: an item in one gives the character its
++/// look, while the gear worn underneath gives the stats. The server owns them.
++/// It sends their state as properties of the player and takes changes as
++/// /appearance commands. On a server that never sends the price the button
++/// stays hidden and nothing here shows.
++/// </summary>
++internal sealed class AppearanceSlotsPanel : IItemListDragHandler
++{
++    internal const uint UnlockedPropertyId = 41000u;      // int: one bit a slot, in the order below
++    internal const uint CostPropertyId = 41001u;          // int: MMDs a slot
++    internal const uint FirstItemPropertyId = 41010u;     // instance id: the item in each slot
++
++    /// <summary>The worn-gear slot each one sits over. The order is the server's: do not change it.</summary>
++    internal static readonly (uint Element, EquipMask Mask, string Name)[] Slots =
++    {
++        (0x100005ABu, EquipMask.HeadWear, "head"),
++        (0x100005ACu, EquipMask.ChestWear | EquipMask.ChestArmor, "chest"),
++        (0x100005ADu, EquipMask.AbdomenWear | EquipMask.AbdomenArmor, "abdomen"),
++        (0x100005AEu, EquipMask.UpperArmWear | EquipMask.UpperArmArmor, "upper arms"),
++        (0x100005AFu, EquipMask.LowerArmWear | EquipMask.LowerArmArmor, "lower arms"),
++        (0x100005B0u, EquipMask.HandWear, "hands"),
++        (0x100005B1u, EquipMask.UpperLegWear | EquipMask.UpperLegArmor, "upper legs"),
++        (0x100005B2u, EquipMask.LowerLegWear | EquipMask.LowerLegArmor, "lower legs"),
++        (0x100005B3u, EquipMask.FootWear, "feet"),
++        (0x100005E9u, EquipMask.Cloak, "cloak"),
++    };
++
++    private readonly Func<ClientObject?> _player;
++    private readonly ClientObjectTable _objects;
++    private readonly Func<ItemType, uint, uint, uint, uint, uint> _iconIds;
++    private readonly Func<ItemType, uint, uint, uint, uint, uint>? _dragIconIds;
++    private readonly Action<string> _send;
++    private readonly UiButton _button;
++    private readonly List<(int Slot, UiItemList List, AppearanceCell Cell)> _cells = new();
++
++    internal AppearanceSlotsPanel(
++        ImportedLayout layout, UiButton slotsButton, Func<ClientObject?> player, ClientObjectTable objects,
++        Func<ItemType, uint, uint, uint, uint, uint> iconIds,
++        Func<ItemType, uint, uint, uint, uint, uint>? dragIconIds,
++        IReadOnlyDictionary<uint, uint>? emptySprites,
++        Func<ClientObject, string> itemName, Func<uint, bool> press, Action<uint> examine,
++        Action<string> send, Action toggled)
++    {
++        _player = player; _objects = objects; _iconIds = iconIds; _dragIconIds = dragIconIds; _send = send;
++
++        for (int i = 0; i < Slots.Length; i++)
++        {
++            int slot = i;
++            if (layout.FindElement(Slots[i].Element) is not UiItemList { Parent: { } parent } worn) continue;
++            var cell = new AppearanceCell
++            {
++                SpriteResolve = worn.SpriteResolve,
++                SourceKind = ItemDragSource.Appearance,
++                SlotIndex = slot,
++                TooltipTextResolve = id => _objects.Get(id) is { } item
++                    ? $"{itemName(item)}\nDrag it out to clear the look" : null,
++                Clicked = () => { if (IsLocked(slot)) _send($"/appearance unlock {Slots[slot].Name}"); },
++            };
++            var list = new UiItemList(worn.SpriteResolve)
++            {
++                Left = worn.Left, Top = worn.Top, Width = worn.Width, Height = worn.Height,
++                Anchors = worn.Anchors, ZOrder = worn.ZOrder, Visible = false,
++                PrimaryItemPressed = press, ExamineItemRequested = examine,
++            };
++            list.Flush();
++            list.AddItem(cell);
++            if (emptySprites is not null && emptySprites.TryGetValue(Slots[i].Element, out uint sprite))
++                cell.EmptySprite = sprite;
++            list.RegisterDragHandler(this);
++            parent.AddChild(list);
++            _cells.Add((slot, list, cell));
++        }
++
++        _button = slotsButton.CopyFace();
++        _button.Left = slotsButton.Left; _button.Top = slotsButton.Top - slotsButton.Height;
++        _button.Width = slotsButton.Width; _button.Height = slotsButton.Height;
++        _button.Anchors = slotsButton.Anchors; _button.ZOrder = slotsButton.ZOrder;
++        _button.Label = "Appearance";
++        _button.LabelFont = slotsButton.LabelFont; _button.LabelColor = slotsButton.LabelColor;
++        _button.LabelAlign = slotsButton.LabelAlign; _button.LabelOffsetX = slotsButton.LabelOffsetX;
++        if (slotsButton.LabelBox is { } box) _button.LabelBox = box with { Width = 80f };   // a longer word
++        _button.OnClick = toggled;
++        _button.Visible = false;
++        slotsButton.Parent?.AddChild(_button);
++    }
++
++    internal UiButton Button => _button;
++    internal IReadOnlyList<(int Slot, UiItemList List, AppearanceCell Cell)> Cells => _cells;
++
++    private int Int(uint id) => _player()?.Properties.Ints.TryGetValue(id, out int value) == true ? value : 0;
++
++    /// <summary>Whether this server has appearance slots.</summary>
++    internal bool Available => _player()?.Properties.Ints.ContainsKey(CostPropertyId) == true;
++
++    private bool IsLocked(int slot) => (Int(UnlockedPropertyId) & (1 << slot)) == 0;
++
++    internal void Show(bool shown)
++    {
++        _button.Selected = shown;
++        foreach (var (_, list, _) in _cells) list.Visible = shown;
++    }
++
++    internal void Refresh(uint selected)
++    {
++        _button.Visible = Available;
++        int cost = Int(CostPropertyId);
++        foreach (var (slot, _, cell) in _cells)
++        {
++            string name = char.ToUpperInvariant(Slots[slot].Name[0]) + Slots[slot].Name[1..];
++            cell.Locked = IsLocked(slot);
++            cell.EmptyTooltip = !cell.Locked ? $"{name}: drop an item here to use its look"
++                : cost == 0 ? $"{name}: click to unlock"
++                : $"{name}: click to unlock for {cost} MMD{(cost == 1 ? "" : "s")}";
++
++            uint id = 0u;
++            _player()?.Properties.InstanceIds.TryGetValue(FirstItemPropertyId + (uint)slot, out id);
++            if (id == 0u || _objects.Get(id) is not { } item) { cell.Clear(); cell.Selected = false; continue; }
++            cell.SetItem(
++                id,
++                _iconIds(item.Type, item.IconId, item.IconUnderlayId, item.IconOverlayId, item.Effects),
++                dragIconTexture: _dragIconIds?.Invoke(
++                    item.Type, item.IconId, item.IconUnderlayId, item.IconOverlayId, item.Effects) ?? 0u);
++            cell.Selected = id == selected;
++        }
++    }
++
++    /// <summary>Lifting a look empties its slot, as lifting a shortcut empties its own. Dropping it back sets it again.</summary>
++    public void OnDragLift(UiItemList sourceList, UiItemSlot sourceCell, ItemDragPayload payload)
++        => _send($"/appearance clear {Slots[sourceCell.SlotIndex].Name}");
++
++    public ItemDragAcceptance OnDragOver(UiItemList targetList, UiItemSlot targetCell, ItemDragPayload payload)
++        => Takes(targetCell, payload) ? ItemDragAcceptance.Accept : ItemDragAcceptance.Reject;
++
++    /// <summary>The server unlocks what the item still needs, asking first, then sets the look.</summary>
++    public void HandleDropRelease(UiItemList targetList, UiItemSlot targetCell, ItemDragPayload payload)
++    {
++        if (Takes(targetCell, payload)) _send($"/appearance set 0x{payload.ObjId:X8}");
++    }
++
++    /// <summary>A pack item that covers the slot. Worn gear stays out: a look has to be carried, not worn.</summary>
++    private bool Takes(UiItemSlot cell, ItemDragPayload payload)
++        => payload.SourceKind is ItemDragSource.Inventory or ItemDragSource.Appearance
++            && _objects.Get(payload.ObjId) is { } item
++            && item.CurrentlyEquippedLocation == EquipMask.None
++            && (item.ValidLocations & Slots[cell.SlotIndex].Mask) != EquipMask.None;
++}
++
++/// <summary>One appearance slot. Unlike a worn-gear slot it takes clicks and has a tooltip while empty.</summary>
++internal sealed class AppearanceCell : UiItemSlot
++{
++    private static readonly Vector4 Shade = new(0f, 0f, 0f, 0.4f);
++    private static readonly Vector4 Brass = new(0.86f, 0.69f, 0.31f, 1f);
++    private static readonly Vector4 Keyhole = new(0.12f, 0.09f, 0.03f, 1f);
++
++    public bool Locked { get; set; }
++    public string? EmptyTooltip { get; set; }
++
++    public override bool HandlesClick => true;
++
++    public override string? GetTooltipText() => ItemId != 0 ? base.GetTooltipText() : EmptyTooltip;
++
++    protected override void OnDraw(UiRenderContext ctx)
++    {
++        base.OnDraw(ctx);
++        if (!Locked) return;
++        ctx.DrawRect(0f, 0f, Width, Height, Shade);
++        float x = Width - 13f, y = Height - 15f;         // a corner, so the body part on the icon stays in view
++        ctx.DrawRect(x + 1f, y, 8f, 2f, Brass);          // the padlock's bow
++        ctx.DrawRect(x + 1f, y, 2f, 6f, Brass);
++        ctx.DrawRect(x + 7f, y, 2f, 6f, Brass);
++        ctx.DrawRect(x, y + 5f, 10f, 7f, Brass);         // and its body
++        ctx.DrawRect(x + 4f, y + 7f, 2f, 3f, Keyhole);
++    }
++}
+diff --git a/src/AcDream.App/UI/Layout/PaperdollController.cs b/src/AcDream.App/UI/Layout/PaperdollController.cs
+index 5100a6f..186ca2c 100644
+--- a/src/AcDream.App/UI/Layout/PaperdollController.cs
++++ b/src/AcDream.App/UI/Layout/PaperdollController.cs
+@@ -21,9 +21,11 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+     public sealed class PaperdollViewState
+     {
+         public bool SlotView { get; private set; }          // false = doll-view (default)
+-        public bool DollVisible    => !SlotView;
++        public bool AppearanceView { get; private set; }    // the slots of looks, when the server has them
++        public bool DollVisible    => !SlotView && !AppearanceView;
+         public bool ArmorSlotsVisible => SlotView;
+-        public void Toggle() => SlotView = !SlotView;
++        public void Toggle() { SlotView = !SlotView; AppearanceView = false; }
++        public void ToggleAppearance() { AppearanceView = !AppearanceView; SlotView = false; }
+     }
+ 
+     private readonly ClientObjectTable _objects;
+@@ -44,6 +46,8 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+     private readonly List<UiItemList> _armorSlots = new();
+     private UiElement? _dollViewport;
+     private UiElement? _dollDragMask;
++    private readonly AppearanceSlotsPanel? _appearance;
++    private UiButton? _slotsButton;
+     private bool _disposed;
+ 
+     private PaperdollController(
+@@ -56,7 +60,8 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+         IReadOnlyDictionary<uint, uint>? emptySlotSprites,
+         bool ownsItemInteraction,
+         IPaperdollFigureLighting? figureLighting,
+-        Func<ClientObject, string> resolveAppropriateName)
++        Func<ClientObject, string> resolveAppropriateName,
++        Action<string>? sendCommand)
+     {
+         ArgumentNullException.ThrowIfNull(resolveAppropriateName);
+         _resolveAppropriateName = resolveAppropriateName;
+@@ -137,6 +142,7 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+         var slotsBtnEl = layout.FindElement(0x100005BEu);
+         if (slotsBtnEl is UiButton slotsBtn)
+         {
++            _slotsButton = slotsBtn;
+             slotsBtn.OnClick = () => { _viewState.Toggle(); ApplyView(); };
+             if (datFont is not null)
+             {
+@@ -147,6 +153,12 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+             }
+         }
+ 
++        if (sendCommand is not null && _slotsButton is not null)
++            _appearance = new AppearanceSlotsPanel(
++                layout, _slotsButton, () => _objects.Get(_playerGuid()), _objects, iconIds, dragIconIds,
++                emptySlotSprites, resolveAppropriateName, PressItem, ExamineItem, sendCommand,
++                () => { _viewState.ToggleAppearance(); ApplyView(); });
++
+         ApplyView();   // initial state = doll-view (armor slots hidden)
+ 
+         Populate();
+@@ -165,11 +177,12 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+         Func<ItemType, uint, uint, uint, uint, uint>? dragIconIds = null,
+         IReadOnlyDictionary<uint, uint>? emptySlotSprites = null,
+         bool ownsItemInteraction = false,
+-        IPaperdollFigureLighting? figureLighting = null)
++        IPaperdollFigureLighting? figureLighting = null,
++        Action<string>? sendCommand = null)
+         => new PaperdollController(
+             layout, objects, playerGuid, iconIds, selection, itemInteraction, emptySlotSprite,
+             datFont, clickMap, dragIconIds, emptySlotSprites, ownsItemInteraction, figureLighting,
+-            resolveAppropriateName);
++            resolveAppropriateName, sendCommand);
+ 
+     private const int DollDragGhostSize = 32;
+ 
+@@ -304,7 +317,10 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+     private void OnObjectChanged(ClientObject o)
+     {
+         if (o.ObjectId == _playerGuid())
++        {
+             ApplyAetheriaVisibility();
++            RefreshAppearance();
++        }
+         else if (Concerns(o))
+             Populate();
+     }
+@@ -321,6 +337,7 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+     private void OnSelectionChanged(SelectionTransition _)
+     {
+         ApplySelectionIndicators();
++        RefreshAppearance();
+         FlashSelectedFigureParts();
+     }
+ 
+@@ -376,13 +393,25 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+         }
+         ApplyAetheriaVisibility();
+         ApplySelectionIndicators();
++        RefreshAppearance();
++    }
++
++    private void RefreshAppearance()
++    {
++        if (_appearance is null) return;
++        _appearance.Refresh(_selection.SelectedObjectId ?? 0u);
++        if (!_appearance.Available && _viewState.AppearanceView)
++        {
++            _viewState.ToggleAppearance();
++            ApplyView();
++        }
+     }
+ 
+     private void ApplyAetheriaVisibility()
+     {
+         AetheriaUnlockState unlocked = AetheriaUnlocks.Read(_objects.Get(_playerGuid()));
+         foreach (var (bit, list) in _aetheriaSlots)
+-            list.Visible = (unlocked & bit) != AetheriaUnlockState.None;
++            list.Visible = (unlocked & bit) != AetheriaUnlockState.None && !_viewState.AppearanceView;
+     }
+ 
+     private void ApplySelectionIndicators()
+@@ -443,6 +472,14 @@ public sealed class PaperdollController : IItemListDragHandler, IRetainedPanelCo
+     {
+         if (_dollViewport is not null) _dollViewport.Visible = _viewState.DollVisible;
+         if (_dollDragMask is not null) _dollDragMask.Visible = _viewState.DollVisible;
++        if (_appearance is not null)
++        {
++            // The looks take the places of the real gear, so all of it goes while they show.
++            foreach (var (_, list) in _slots) list.Visible = !_viewState.AppearanceView;
++            _appearance.Show(_viewState.AppearanceView);
++            _slotsButton!.Selected = _viewState.SlotView;
++            ApplyAetheriaVisibility();
++        }
+         foreach (var a in _armorSlots) a.Visible = _viewState.ArmorSlotsVisible;
+     }
+ 
+diff --git a/src/AcDream.App/UI/RetailUiRuntime.cs b/src/AcDream.App/UI/RetailUiRuntime.cs
+index 87275ae..bb9c575 100644
+--- a/src/AcDream.App/UI/RetailUiRuntime.cs
++++ b/src/AcDream.App/UI/RetailUiRuntime.cs
+@@ -4521,7 +4521,12 @@ public sealed class RetailUiRuntime : IDisposable
+             ResolveAppropriateItemName,
+             contents, _bindings.Assets.DefaultFont, paperdollClickMap,
+             b.ResolveDragIcon, paperdollEmptySprites,
+-            figureLighting: PaperdollFigureLighting);
++            figureLighting: PaperdollFigureLighting,
++            sendCommand: text => ChatCommandRouter.Submit(
++                text,
++                _bindings.Chat.ViewModel,
++                _bindings.Chat.CommandBus(),
++                ChatChannelKind.Say));
+         Host.WindowManager.AttachController(
+             WindowNames.Inventory,
+             new RetainedPanelControllerGroup(inventory, paperdoll));
+diff --git a/src/AcDream.App/UI/UiButton.cs b/src/AcDream.App/UI/UiButton.cs
+index dafcb15..87e3b29 100644
+--- a/src/AcDream.App/UI/UiButton.cs
++++ b/src/AcDream.App/UI/UiButton.cs
+@@ -275,6 +275,10 @@ public sealed class UiButton : UiElement, IUiGlobalTimeListener, IUiDatStateful
+         UpdateVisualState();
+     }
+ 
++    /// <summary>A second button with this one's face.</summary>
++    internal UiButton CopyFace() => new(
++        _info, _resolve, _mediaInfo, _faceSegments.Select(static segment => segment.Info).ToArray());
++
+     public override bool ConsumesDatChildren => true;
+ 
+     public override bool HandlesClick => true;
+diff --git a/tests/AcDream.App.Tests/UI/Layout/AppearanceSlotsPanelTests.cs b/tests/AcDream.App.Tests/UI/Layout/AppearanceSlotsPanelTests.cs
+new file mode 100644
+index 0000000..8cbc7cf
+--- /dev/null
++++ b/tests/AcDream.App.Tests/UI/Layout/AppearanceSlotsPanelTests.cs
+@@ -0,0 +1,123 @@
++using System.Collections.Generic;
++using System.Linq;
++using AcDream.App.UI;
++using AcDream.App.UI.Layout;
++using AcDream.Core.Items;
++using Xunit;
++
++namespace AcDream.App.Tests.UI.Layout;
++
++public class AppearanceSlotsPanelTests
++{
++    private const uint Player = 0x50000001u, Girth = 0x80000001u, Sword = 0x80000002u, Worn = 0x80000003u;
++    private const int Abdomen = 2;
++
++    private sealed class RootElement : UiElement { }
++
++    private static (AppearanceSlotsPanel panel, ClientObjectTable objects, List<string> sent) Build()
++    {
++        var root = new RootElement { Width = 224, Height = 214 };
++        var byId = new Dictionary<uint, UiElement>();
++        foreach (var (element, _, _) in AppearanceSlotsPanel.Slots)
++        {
++            var list = new UiItemList { Width = 32, Height = 32 };
++            byId[element] = list; root.AddChild(list);
++        }
++        var slots = new UiButton(new ElementInfo(), static _ => (0u, 0, 0)) { Top = 100, Height = 20, Width = 80 };
++        root.AddChild(slots);
++        var objects = new ClientObjectTable();
++        objects.AddOrUpdate(new ClientObject { ObjectId = Player });
++        objects.AddOrUpdate(new ClientObject { ObjectId = Girth, ValidLocations = EquipMask.AbdomenArmor });
++        objects.AddOrUpdate(new ClientObject { ObjectId = Sword, ValidLocations = EquipMask.MeleeWeapon });
++        objects.AddOrUpdate(new ClientObject
++        {
++            ObjectId = Worn, ValidLocations = EquipMask.AbdomenArmor, CurrentlyEquippedLocation = EquipMask.AbdomenArmor,
++        });
++        var sent = new List<string>();
++        var panel = new AppearanceSlotsPanel(
++            new ImportedLayout(root, byId), slots, () => objects.Get(Player), objects, (_, _, _, _, _) => 1u, null, null,
++            _ => "Girth", _ => false, _ => { }, sent.Add, () => { });
++        return (panel, objects, sent);
++    }
++
++    private static void Drop(AppearanceSlotsPanel panel, int slot, uint item, ItemDragSource from = ItemDragSource.Inventory)
++    {
++        var (_, list, cell) = panel.Cells[slot];
++        panel.HandleDropRelease(list, cell, new ItemDragPayload(item, from, 0, null));
++    }
++
++    [Fact]
++    public void Button_shows_only_on_a_server_that_sends_a_price()
++    {
++        var (panel, objects, _) = Build();
++        panel.Refresh(0u);
++        Assert.False(panel.Button.Visible);
++        objects.UpdateIntProperty(Player, AppearanceSlotsPanel.CostPropertyId, 10);
++        panel.Refresh(0u);
++        Assert.True(panel.Button.Visible);
++    }
++
++    [Fact]
++    public void Clicking_a_locked_slot_asks_to_unlock_it_and_an_open_one_does_not()
++    {
++        var (panel, objects, sent) = Build();
++        objects.UpdateIntProperty(Player, AppearanceSlotsPanel.CostPropertyId, 10);
++        panel.Refresh(0u);
++        Assert.Equal("Abdomen: click to unlock for 10 MMDs", panel.Cells[Abdomen].Cell.GetTooltipText());
++        panel.Cells[Abdomen].Cell.Clicked!();
++        Assert.Equal(new[] { "/appearance unlock abdomen" }, sent);
++
++        objects.UpdateIntProperty(Player, AppearanceSlotsPanel.UnlockedPropertyId, 1 << Abdomen);
++        panel.Refresh(0u);
++        Assert.False(panel.Cells[Abdomen].Cell.Locked);
++        panel.Cells[Abdomen].Cell.Clicked!();
++        Assert.Single(sent);
++    }
++
++    [Fact]
++    public void Drop_takes_a_carried_item_that_covers_the_slot_and_nothing_else()
++    {
++        var (panel, _, sent) = Build();
++        Drop(panel, Abdomen, Sword);
++        Drop(panel, Abdomen, Worn);
++        Drop(panel, Abdomen, Girth, ItemDragSource.Vendor);
++        Drop(panel, 0, Girth);
++        Assert.Empty(sent);
++        Drop(panel, Abdomen, Girth);
++        Assert.Equal(new[] { "/appearance set 0x80000001" }, sent);
++    }
++
++    [Fact]
++    public void Slot_shows_the_item_the_server_names_and_lifting_it_clears_it()
++    {
++        var (panel, objects, sent) = Build();
++        objects.UpdateInstanceIdProperty(Player, AppearanceSlotsPanel.FirstItemPropertyId + Abdomen, Girth);
++        panel.Refresh(Girth);
++        var (_, list, cell) = panel.Cells[Abdomen];
++        Assert.Equal(Girth, cell.ItemId);
++        Assert.True(cell.Selected);
++        Assert.Equal(1, panel.Cells.Count(c => c.Cell.ItemId != 0u));
++        panel.OnDragLift(list, cell, (ItemDragPayload)cell.GetDragPayload()!);
++        Assert.Equal(new[] { "/appearance clear abdomen" }, sent);
++
++        objects.UpdateInstanceIdProperty(Player, AppearanceSlotsPanel.FirstItemPropertyId + Abdomen, 0u);
++        panel.Refresh(0u);
++        Assert.Equal(0u, cell.ItemId);
++    }
++
++    [Fact]
++    public void Appearance_and_slots_views_replace_each_other()
++    {
++        var v = new PaperdollController.PaperdollViewState();
++        v.ToggleAppearance();
++        Assert.True(v.AppearanceView);
++        Assert.False(v.DollVisible);
++        v.Toggle();
++        Assert.True(v.SlotView);
++        Assert.False(v.AppearanceView);
++        v.ToggleAppearance();
++        Assert.False(v.SlotView);
++        v.ToggleAppearance();
++        Assert.True(v.DollVisible);
++    }
++}

@@ -1,0 +1,10 @@
+{
+  "Name": "AppearanceSlots",
+  "Author": "AaronOriginate",
+  "Description": "Appearance slots: an item in the slot gives the look, the gear underneath gives the stats. Slots unlock with MMDs.",
+  "Version": "2.0.0",
+  "Priority": 0,
+  "Enabled": true,
+  "HotReload": false,
+  "RegisterCommands": true
+}

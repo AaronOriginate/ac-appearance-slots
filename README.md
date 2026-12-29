@@ -1,57 +1,98 @@
-# AC appearance slots
+# AC Appearance Slots
 
-A server mod for [ACE](https://github.com/ACEmulator/ACE). Players unlock the look of armour, clothing and cloaks with MMDs (250,000 trade notes), then wear that look over their real gear. Stats, sets and spells still come from the real gear. Everyone sees the look, with no client change.
+Guild Wars 2 style appearance slots for Asheron's Call servers that run [ACEmulator](https://github.com/ACEmulator/ACE). Put an item in an appearance slot and your character looks like that item. Your stats still come from the gear you are really wearing.
 
-## Player commands
+![The Appearance view in the inventory window, with the character wearing the looks](docs/inventory.png)
 
-| Command | Effect |
-| --- | --- |
-| `/wardrobe` | Help, and what you have on |
-| `/wardrobe preview` | Try on the item you last examined for 15 seconds. Only you see it. Add a number to try an unlocked look |
-| `/wardrobe unlock` | Unlock the look of the item you last examined. Asks first. You keep the item |
-| `/wardrobe list [slot or name] [page]` | Your unlocked looks and their numbers |
-| `/wardrobe wear #` | Put a look on |
-| `/wardrobe clear [slot or all]` | Back to your real gear |
+## How it works
 
-Slots: head, chest, abdomen, upperarms, lowerarms, hands, upperlegs, lowerlegs, feet, cloak.
+1. Open your inventory and click **Appearance**, above **Slots**.
+2. Click a locked slot and pay its price in MMDs. Each slot is unlocked once per character.
+3. Drag an item from your pack onto the slot. Everyone sees the new look.
+4. Drag the item out of the slot to go back to your real gear.
+
+## Screenshots
+
+### Locked slots
+
+Every slot starts locked. The green part of each icon shows what it covers.
+
+![Ten locked appearance slots](docs/locked.png)
+
+### Dragging an item in
+
+The character still shows the real gear: green Seasoned Explorer armour.
+
+![Dragging Amuli Leggings onto the abdomen slot](docs/drag.png)
+
+### Unlocking
+
+Leggings cover three slots, so the server asks for all three at once.
+
+![The question: unlock your abdomen, upper legs, lower legs appearance slots for 30 MMDs](docs/unlock.png)
+
+### Layering
+
+Amuli Leggings on their own fill three slots. An Auroric Exarch Girth on top then takes just the abdomen.
+
+| Leggings | Leggings with the girth over them |
+|---|---|
+| ![Amuli Leggings in three slots](docs/leggings.png) | ![The girth in the abdomen slot, leggings still on the legs](docs/girth.png) |
+
+### Real gear underneath
+
+The normal Slots view still shows the armour that gives the stats.
+
+![The Slots view with the real armour, while the character shows the looks](docs/slots.png)
 
 ## Rules
 
-- Unlocks are shared by every character on the account. What is worn is set per character.
-- A look takes every slot its item covers, so a robe replaces most other looks.
-- The colour is part of the look. Another colour of a look you own costs less.
-- A look only shows while real gear is worn in one of its slots.
-- The show helm and show cloak options still apply to looks that are only a helm or only a cloak.
-- Real gear stays visible wherever no look covers it.
+- There are ten slots: head, chest, abdomen, upper arms, lower arms, hands, upper legs, lower legs, feet and cloak.
+- An item needs every slot it covers. If some are locked, the server offers to unlock the rest in one go.
+- You can layer items. A one-slot girth over full leggings takes the abdomen, and the leggings keep the legs. Take the girth out and the leggings get the abdomen back.
+- The item stays in your pack and takes up space there. It adds no stats, spells or armour, and you do not need to meet its wield requirements.
+- If the item leaves your pack (sold, traded, dropped or put on), its slots empty.
+- Helm and cloak looks follow the game's own options to show your helm and cloak.
+- Weapons, shields and jewellery have no appearance slot.
 
-## Settings
+## Parts
 
-`Settings.json` in the mod's folder, read when the mod starts.
+| Folder | What it is |
+|---|---|
+| `server` | The ACE mod: unlocking, MMDs, saving and drawing |
+| `client` | A patch that adds the Appearance view to OpenAC, and [the protocol](client/PROTOCOL.md) for any other client |
+| `tests` | Checks for the slot rules, and for drawing every clothing model in the game |
+
+Without a patched client the same things work as chat commands: `/appearance`, `/appearance unlock <slot>`, `/appearance set` (uses the last item you examined) and `/appearance clear <slot or all>`.
+
+## Server install
+
+1. Build it: `./build.sh <folder with ACE.Server.dll> [game files folder]`. This needs the .NET 10 SDK. With the game files folder it also runs the drawing checks.
+2. Copy `dist/AppearanceSlots` into the server's `Mods` folder.
+3. Restart the server.
+
+`Settings.json` in the mod's folder:
 
 | Setting | Default | Meaning |
-| --- | --- | --- |
-| `NoteWcid`, `NoteName` | 20630, MMD | What unlocks are paid in |
-| `UnlockCost` | 4 | A new look |
-| `ColourCost` | 1 | Another colour of a look the account has |
-| `WearCost` | 0 | Each time a look is put on |
-| `RequireWornItem` | true | Looks need real gear in the slot |
-| `PreviewSeconds` | 15 | Length of a preview |
+|---|---|---|
+| `NoteWcid` | 20630 | The item slots are paid for in. 20630 is the 250,000 trade note (MMD) |
+| `NoteName` | MMD | Its name in messages |
+| `SlotCost` | 10 | How many each slot costs |
+| `RequireWornItem` | false | When true, a look only shows while you wear real gear in one of its slots |
 
-## Build and install
+What is unlocked and what is in each slot are saved on the character, in the server's own database.
 
-Needs the .NET 10 SDK or later, and a built ACE server.
+## Client install
 
-```sh
-./build.sh <folder with ACE.Server.dll> [folder with client_portal.dat]
+The patch is for [OpenAC](https://github.com/eriknihlen/OpenAC) at commit `e09833c`:
+
+```
+git checkout e09833c
+git apply openac.patch
 ```
 
-This runs the tests, then builds `dist/AppearanceSlots`. The second folder adds tests that draw every clothing model in the game. Copy `dist/AppearanceSlots` into the server's mods folder and restart the server.
+Then build OpenAC as usual. The Appearance button only shows on a server that has the mod.
 
-Unlocks are saved in `AppearanceSlots/Data/<account id>.json`. Back that folder up with the database, and keep it (and your `Settings.json`) when updating the mod.
+## Licence
 
-## Limits
-
-- No weapons, shields or jewellery. Held items are drawn as separate objects, not as part of the character.
-- No window: it is chat commands and the game's own yes/no box.
-- Items with no clothing model of their own, such as some guises, cannot be unlocked.
-- Written and tested against ACE on .NET 10.
+MIT, see [LICENSE](LICENSE). `client/openac.patch` changes OpenAC, which is also MIT licensed: see [client/OPENAC-LICENSE](client/OPENAC-LICENSE).

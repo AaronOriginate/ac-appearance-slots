@@ -10,7 +10,7 @@
     <ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>None</ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../src/Settings.cs;../src/Slots.cs;../src/Wardrobe.cs;../src/Overlay.cs" />
+    <Compile Include="../server/Settings.cs;../server/Slots.cs;../server/Overlay.cs" />
     <Reference Include="ACE.Common;ACE.DatLoader;ACE.Entity;log4net" />
     <!-- log4net needs it -->
     <PackageReference Include="System.Configuration.ConfigurationManager" Version="10.0.0" />

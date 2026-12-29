@@ -22,7 +22,7 @@ public static class Overlay
     public static ClothingTable Table(Look look) => DatManager.PortalDat.ReadFromDat<ClothingTable>(look.ClothingBase);
 
     /// <summary>Body parts first, then hands, feet and head: the order the server layers real armour in.</summary>
-    static uint Layer(Look look) => (uint)(Table(look).GetVisualPriority() ?? 0);
+    public static uint Layer(Look look) => (uint)(Table(look).GetVisualPriority() ?? 0);
 
     static IEnumerable<byte> Parts(uint clothingBase, uint[] setups)
     {
@@ -45,9 +45,10 @@ public static class Overlay
         }
     }
 
+    /// <summary>Draws looks in the order given: later ones go on top.</summary>
     public static void Apply(ObjDesc desc, IEnumerable<Look> looks, params uint[] setups)
     {
-        foreach (var look in looks.OrderBy(Layer))
+        foreach (var look in looks)
         {
             var table = Table(look);
             if (Fit(table, setups) is not uint setup) continue;
